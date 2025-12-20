@@ -11,7 +11,6 @@ return new class extends Migration
         Schema::create('categories', function (Blueprint $table) {
             $table->id();
             $table->string('name');
-            $table->enum('type', ['income', 'expense'])->index();
             $table->string('icon')->nullable();
             $table->string('color', 7)->nullable(); // hex color like #FF0000
             $table->foreignId('user_id')->nullable()->constrained()->onDelete('cascade'); // optional owner

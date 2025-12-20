@@ -12,7 +12,6 @@ class Category extends Model
 
     protected $fillable = [
         'name',       // display name e.g. "Food"
-        'type',       // 'income' or 'expense'
         'icon',       // optional icon name/string
         'color',      // optional color hex
         'user_id',    // optional owner for multi-user apps
@@ -57,19 +56,4 @@ class Category extends Model
         return $this->hasMany(self::class, 'parent_id');
     }
 
-    /**
-     * Scope to only income categories.
-     */
-    public function scopeIncome($query)
-    {
-        return $query->where('type', 'income');
-    }
-
-    /**
-     * Scope to only expense categories.
-     */
-    public function scopeExpense($query)
-    {
-        return $query->where('type', 'expense');
-    }
 }

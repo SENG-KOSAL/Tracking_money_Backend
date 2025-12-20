@@ -11,9 +11,26 @@ use App\Models\MonthlySummary;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\DB;
 use Carbon\Carbon;
-
+use App\Http\Requests\UpdateTransactionRequest;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 class TransactionController extends Controller
 {
+    /**
+     * List all transactions (no auth required).
+     */
+    public function index(): JsonResponse
+    {
+        $transactions = Transaction::with(['category', 'wallet'])
+            ->orderByDesc('date')
+            ->orderByDesc('id')
+            ->get();
+
+        return response()->json([
+            'status' => 'success',
+            'transactions' => $transactions,
+        ], 200);
+    }
+
     /**
      * Store a new transaction (income or expense).
      *
@@ -73,9 +90,9 @@ class TransactionController extends Controller
                 // Try to find a budget for the same category and month.
                 // Assume Budget has fields: id, category_id, month (YYYY-MM), amount, used_amount
                 $budget = Budget::where('category_id', $data['category_id'])
-                                ->where('month', $monthKey)
-                                ->lockForUpdate()
-                                ->first();
+                    ->where('month', $monthKey)
+                    ->lockForUpdate()
+                    ->first();
 
                 if ($budget) {
                     $budget->used_amount = $budget->used_amount + $data['amount'];
@@ -115,6 +132,256 @@ class TransactionController extends Controller
             return response()->json([
                 'status' => 'error',
                 'message' => 'Failed to create transaction.',
+                'error' => $e->getMessage(),
+            ], 500);
+        }
+    }
+    public function update(UpdateTransactionRequest $request, int $id): JsonResponse
+    {
+        $data = $request->validated();
+
+        DB::beginTransaction();
+        try {
+            // Lock the transaction row to avoid concurrent edits
+            /** @var Transaction $transaction */
+            $transaction = Transaction::where('id', $id)->lockForUpdate()->firstOrFail();
+
+            // Old values
+            $oldAmount = (float) $transaction->amount;
+            $oldType = $transaction->type;
+            $oldWalletId = $transaction->wallet_id;
+            $oldCategoryId = $transaction->category_id;
+            $oldDate = Carbon::parse($transaction->date);
+            $oldMonthKey = $oldDate->format('Y-m');
+
+            // Build new values by merging existing and provided
+            $newAmount = array_key_exists('amount', $data) ? (float) $data['amount'] : $oldAmount;
+            $newType = $data['type'] ?? $oldType;
+            $newWalletId = array_key_exists('wallet_id', $data) ? ($data['wallet_id'] ?? null) : $oldWalletId;
+            $newCategoryId = $data['category_id'] ?? $oldCategoryId;
+            $newDate = array_key_exists('date', $data) ? Carbon::parse($data['date']) : $oldDate;
+            $newMonthKey = $newDate->format('Y-m');
+            $newNote = array_key_exists('note', $data) ? $data['note'] : $transaction->note;
+
+            $affectedWallets = [];
+            $affectedMonthlySummaries = [];
+
+            // 1) Reverse old wallet effect (if any)
+            if (!empty($oldWalletId)) {
+                $oldWallet = Wallet::where('id', $oldWalletId)->lockForUpdate()->first();
+                if ($oldWallet) {
+                    if ($oldType === 'income') {
+                        // Subtract the old income
+                        $oldWallet->balance = $oldWallet->balance - $oldAmount;
+                    } else { // expense
+                        // Refund the old expense
+                        $oldWallet->balance = $oldWallet->balance + $oldAmount;
+                    }
+                    $oldWallet->save();
+                    $affectedWallets[$oldWallet->id] = ['id' => $oldWallet->id, 'balance' => (float) $oldWallet->balance];
+                }
+            }
+
+            // 2) Reverse old budget/summary effects
+            if ($oldType === 'expense') {
+                // Budget for old category & month
+                $oldBudget = Budget::where('category_id', $oldCategoryId)
+                    ->where('month', $oldMonthKey)
+                    ->lockForUpdate()
+                    ->first();
+                if ($oldBudget) {
+                    $oldBudget->used_amount = max(0, $oldBudget->used_amount - $oldAmount);
+                    $oldBudget->save();
+                }
+            }
+
+            // Monthly summary reverse (old month)
+            $oldMonthlySummary = MonthlySummary::where('month', $oldMonthKey)->lockForUpdate()->first();
+            if ($oldMonthlySummary) {
+                if ($oldType === 'income') {
+                    $oldMonthlySummary->total_income = max(0, $oldMonthlySummary->total_income - $oldAmount);
+                } else {
+                    $oldMonthlySummary->total_expense = max(0, $oldMonthlySummary->total_expense - $oldAmount);
+                }
+                $oldMonthlySummary->save();
+                $affectedMonthlySummaries[$oldMonthlySummary->month] = $oldMonthlySummary->fresh();
+            }
+
+            // 3) Apply new wallet effect (if any)
+            if (!empty($newWalletId)) {
+                // If wallet changed and it's the same id as old, it was already locked above; but we locked oldWallet only when oldWalletId existed.
+                // For simplicity, lock the new wallet row now (it's safe even if it's the same).
+                $newWallet = Wallet::where('id', $newWalletId)->lockForUpdate()->first();
+                if ($newWallet) {
+                    if ($newType === 'income') {
+                        $newWallet->balance = $newWallet->balance + $newAmount;
+                    } else { // expense
+                        $newWallet->balance = $newWallet->balance - $newAmount;
+                    }
+                    $newWallet->save();
+                    $affectedWallets[$newWallet->id] = ['id' => $newWallet->id, 'balance' => (float) $newWallet->balance];
+                }
+            }
+
+            // 4) Apply new budget/summary effects (new month / new category)
+            if ($newType === 'expense') {
+                $newBudget = Budget::where('category_id', $newCategoryId)
+                    ->where('month', $newMonthKey)
+                    ->lockForUpdate()
+                    ->first();
+
+                if (! $newBudget) {
+                    // Only create budget record if you want automatic budget creation.
+                    // If you prefer not to create budgets automatically, skip creation and only update if exists.
+                    $newBudget = Budget::create([
+                        'category_id' => $newCategoryId,
+                        'month' => $newMonthKey,
+                        'amount' => 0,
+                        'used_amount' => 0,
+                    ]);
+                }
+
+                if ($newBudget) {
+                    $newBudget->used_amount = $newBudget->used_amount + $newAmount;
+                    $newBudget->save();
+                }
+            }
+
+            // Monthly summary apply (new month)
+            $newMonthlySummary = MonthlySummary::where('month', $newMonthKey)->lockForUpdate()->first();
+            if (! $newMonthlySummary) {
+                $newMonthlySummary = MonthlySummary::create([
+                    'month' => $newMonthKey,
+                    'total_income' => 0,
+                    'total_expense' => 0,
+                ]);
+            }
+
+            if ($newType === 'income') {
+                $newMonthlySummary->total_income = $newMonthlySummary->total_income + $newAmount;
+            } else {
+                $newMonthlySummary->total_expense = $newMonthlySummary->total_expense + $newAmount;
+            }
+            $newMonthlySummary->save();
+            $affectedMonthlySummaries[$newMonthlySummary->month] = $newMonthlySummary->fresh();
+
+            // 5) Persist transaction changes
+            $transaction->amount = $newAmount;
+            $transaction->type = $newType;
+            $transaction->category_id = $newCategoryId;
+            $transaction->wallet_id = $newWalletId;
+            $transaction->date = $newDate->toDateString();
+            $transaction->note = $newNote;
+            $transaction->save();
+
+            DB::commit();
+
+            // Build response: include updated transaction, affected wallets and monthly summaries
+            return response()->json([
+                'status' => 'success',
+                'transaction' => $transaction->fresh(),
+                'wallets' => array_values($affectedWallets),
+                'monthly_summaries' => array_values($affectedMonthlySummaries),
+            ], 200);
+        } catch (\Illuminate\Database\Eloquent\ModelNotFoundException $e) {
+            DB::rollBack();
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Transaction not found.',
+            ], 404);
+        } catch (\Throwable $e) {
+            DB::rollBack();
+            // In production, log the error instead of returning it
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Failed to update transaction.',
+                'error' => $e->getMessage(),
+            ], 500);
+        }
+    }
+    public function destroy(int $id): JsonResponse
+    {
+        DB::beginTransaction();
+        try {
+            /** @var Transaction $transaction */
+            $transaction = Transaction::where('id', $id)->lockForUpdate()->firstOrFail();
+
+            $amount = (float) $transaction->amount;
+            $type = $transaction->type;
+            $walletId = $transaction->wallet_id;
+            $categoryId = $transaction->category_id;
+            $date = Carbon::parse($transaction->date);
+            $monthKey = $date->format('Y-m');
+
+            $updatedWallet = null;
+            $updatedBudget = null;
+            $updatedMonthlySummary = null;
+
+            // Reverse wallet effect
+            if (!empty($walletId)) {
+                $wallet = Wallet::where('id', $walletId)->lockForUpdate()->first();
+                if ($wallet) {
+                    if ($type === 'income') {
+                        // Removing an income => subtract it from wallet
+                        $wallet->balance = $wallet->balance - $amount;
+                    } else { // expense
+                        // Removing an expense => refund it to wallet
+                        $wallet->balance = $wallet->balance + $amount;
+                    }
+                    $wallet->save();
+                    $updatedWallet = ['id' => $wallet->id, 'balance' => (float) $wallet->balance];
+                }
+            }
+
+            // Reverse budget usage if expense
+            if ($type === 'expense') {
+                $budget = Budget::where('category_id', $categoryId)
+                    ->where('month', $monthKey)
+                    ->lockForUpdate()
+                    ->first();
+                if ($budget) {
+                    $budget->used_amount = max(0, $budget->used_amount - $amount);
+                    $budget->save();
+                    $updatedBudget = $budget->fresh();
+                }
+            }
+
+            // Update monthly summary
+            $monthlySummary = MonthlySummary::where('month', $monthKey)->lockForUpdate()->first();
+            if ($monthlySummary) {
+                if ($type === 'income') {
+                    $monthlySummary->total_income = max(0, $monthlySummary->total_income - $amount);
+                } else {
+                    $monthlySummary->total_expense = max(0, $monthlySummary->total_expense - $amount);
+                }
+                $monthlySummary->save();
+                $updatedMonthlySummary = $monthlySummary->fresh();
+            }
+
+            // Delete the transaction
+            $transaction->delete();
+
+            DB::commit();
+
+            return response()->json([
+                'status' => 'success',
+                'deleted_transaction_id' => $id,
+                'wallet' => $updatedWallet,
+                'budget' => $updatedBudget,
+                'monthly_summary' => $updatedMonthlySummary,
+            ], 200);
+        } catch (ModelNotFoundException $e) {
+            DB::rollBack();
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Transaction not found.',
+            ], 404);
+        } catch (\Throwable $e) {
+            DB::rollBack();
+            // Log exception as needed in production
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Failed to delete transaction.',
                 'error' => $e->getMessage(),
             ], 500);
         }
